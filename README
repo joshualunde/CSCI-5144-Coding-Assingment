@@ -1,0 +1,328 @@
+================================================================
+C KEY-VALUE HTTP SERVER
+================================================================
+
+A small, multi-threaded key-value store written in C. It listens on a
+TCP port, speaks a minimal HTTP/1.1 + JSON API, saves every change to a
+write-ahead log so data survives restarts, and records every request in
+an operations log with timestamps.
+
+The project also includes a benchmark client (kv_bench) that spreads
+keys across 1-3 server instances using a consistent hash ring, plus a
+Dockerfile and docker-compose.yml for running three instances side by
+side.
+
+
+----------------------------------------------------------------
+CONTENTS
+----------------------------------------------------------------
+
+  server.c, kv_store.c, kv_store.h
+      HTTP server (request parsing, routing, JSON, operation logging)
+      and the thread-safe storage layer (in-memory list + data.wal).
+
+  hash.c, hash.h
+      Consistent hash ring (used by the benchmark to pick a server
+      for each key).
+
+  kv_bench.c
+      Benchmark client for 1, 2, or 3 server instances.
+
+  Makefile
+      Builds kv_server and kv_bench.
+
+  Dockerfile, docker-compose.yml
+      Container image and a 3-instance setup (ports 8081-8083).
+
+  benchmark_results/
+      Saved output from benchmark trials.
+
+  data.wal
+      Persistent data file (created automatically in the working
+      directory).
+
+  operations.log
+      Request log (created automatically in the working directory).
+
+
+----------------------------------------------------------------
+REQUIREMENTS
+----------------------------------------------------------------
+
+  - A C11 compiler (cc, gcc, or clang) and make
+  - A POSIX system (Linux or macOS) with pthreads
+  - curl, for trying the API by hand
+  - Docker and Docker Compose (optional, only for the multi-instance
+    setup)
+
+
+----------------------------------------------------------------
+BUILD
+----------------------------------------------------------------
+
+  make          Builds kv_server and kv_bench
+  make clean    Removes both binaries
+
+
+----------------------------------------------------------------
+RUN THE SERVER
+----------------------------------------------------------------
+
+  ./kv_server            Listens on port 8080
+  ./kv_server 9000       Listens on port 9000
+
+You should see:
+
+  C key-value server running on http://127.0.0.1:8080
+
+Stop the server with Ctrl-C.
+
+Notes:
+
+  - The port must be an integer from 1 to 65535.
+
+  - By default the server binds to 127.0.0.1 (this machine only). To
+    bind to a different address, set the KV_BIND environment variable:
+
+      KV_BIND=0.0.0.0 ./kv_server 8080
+
+  - data.wal and operations.log are created in the directory you start
+    the server from. Start it from the same directory each time if you
+    want your data back.
+
+
+----------------------------------------------------------------
+API
+----------------------------------------------------------------
+
+Keys go in the URL path (/<key>). Values are sent and returned as JSON
+of the form {"value":"..."}. Every response is JSON, and the
+connection is closed after each request.
+
+  PUT /<key>      Body: {"value":"text"}
+                  Success: 200 {"message":"Value stored"}
+                  Creates a key or overwrites its value.
+
+  POST /<key>     Body: {"value":"text"}
+                  Success: 200 {"message":"Value stored"}
+                  Same as PUT (the benchmark uses POST).
+
+  GET /<key>      No body.
+                  Success: 200 {"value":"text"}
+                  Reads a key.
+
+  DELETE /<key>   No body.
+                  Success: 200 {"message":"Key deleted"}
+                  Removes a key.
+
+
+EXAMPLES
+
+  Store a value:
+    curl -X PUT http://127.0.0.1:8080/name -d '{"value":"Alice"}'
+    {"message":"Value stored"}
+
+  Read it back:
+    curl http://127.0.0.1:8080/name
+    {"value":"Alice"}
+
+  Overwrite it:
+    curl -X PUT http://127.0.0.1:8080/name -d '{"value":"Bob"}'
+
+  Delete it:
+    curl -X DELETE http://127.0.0.1:8080/name
+    {"message":"Key deleted"}
+
+  Read a key that does not exist:
+    curl -i http://127.0.0.1:8080/name
+    HTTP/1.1 404 Not Found
+    {"error":"Key not found"}
+
+
+ERROR RESPONSES
+
+  400  Invalid key, malformed HTTP request, or bad/missing JSON body.
+       {"error":"Invalid key"}
+       {"error":"Malformed HTTP request"}
+       {"error":"Expected JSON string without newlines"}
+
+  404  GET or DELETE on a key that does not exist.
+       {"error":"Key not found"}
+
+  405  Any method other than GET, PUT, POST, or DELETE.
+       {"error":"Unsupported method"}
+
+  413  Request larger than 16 KB.
+       {"error":"Request too large"}
+
+  500  Storage failure (for example, data.wal cannot be written).
+       {"error":"Could not store value"} (or similar)
+
+
+LIMITS AND RULES
+
+  - Keys: 1-255 characters. Letters, digits, underscore, hyphen, and
+    period only (so /bad/key is rejected).
+
+  - Values: up to 4096 characters. Must be a JSON string and cannot
+    contain newlines.
+
+  - Body format: exactly one property, "value", holding a string.
+    Standard escapes (\" \\ \/ \n \r \t \b \f) are accepted. \uXXXX
+    Unicode escapes are not supported.
+
+  - Requests must use Content-Length (chunked encoding is not
+    supported). Idle connections time out after 5 seconds.
+
+
+----------------------------------------------------------------
+PERSISTENCE
+----------------------------------------------------------------
+
+Every successful PUT/POST and DELETE is appended to data.wal and
+flushed BEFORE the in-memory data changes. On startup the server
+replays the file to rebuild its state, so data survives restarts and
+crashes.
+
+File format (fields separated by a TAB character):
+
+  P <TAB> name <TAB> Alice      (put)
+  D <TAB> name                  (delete)
+
+If data.wal contains a malformed or truncated line, the server refuses
+to start and prints an error. To reset the store, stop the server and
+delete data.wal.
+
+
+----------------------------------------------------------------
+LOGGING
+----------------------------------------------------------------
+
+Every request is appended to operations.log with a local timestamp,
+the method, the key, and the HTTP status returned:
+
+  2026-12-10T07:27:15+0000 PUT key=name status=200
+  2026-12-10T07:27:15+0000 GET key=missing status=404
+  2026-12-10T07:27:15+0000 DELETE key=name status=200
+
+
+----------------------------------------------------------------
+CONCURRENCY
+----------------------------------------------------------------
+
+The server handles each connection on its own thread. All store
+operations (including PUT and DELETE on the same key) are guarded by a
+single mutex in kv_store.c, and log writes have their own mutex, so
+concurrent clients never corrupt data or interleave log lines.
+
+
+----------------------------------------------------------------
+RUNNING WITH DOCKER (3 INSTANCES)
+----------------------------------------------------------------
+
+  docker compose up -d --build
+
+This starts three servers, each with its own persistent volume:
+
+  kv1   http://127.0.0.1:8081
+  kv2   http://127.0.0.1:8082
+  kv3   http://127.0.0.1:8083
+
+Useful commands:
+
+  curl -X PUT http://127.0.0.1:8082/name -d '{"value":"Alice"}'
+  docker compose logs kv1       View a server's console output
+  docker compose down           Stop (data stays in the volumes)
+  docker compose down -v        Stop and delete all stored data
+
+The ports are published on 127.0.0.1 only. Inside a container the
+server binds to 0.0.0.0 on port 8080 and stores data.wal and
+operations.log in /data.
+
+
+----------------------------------------------------------------
+BENCHMARKING
+----------------------------------------------------------------
+
+kv_bench writes and then reads back a set of keys (bench_0, bench_1,
+...), choosing which server owns each key with a consistent hash ring.
+It reports how many keys went to each server, plus throughput and
+latency for the PUT and GET phases.
+
+Step 1: Start the servers on ports 8081, 8082, and 8083, each with its
+own working directory. The easiest way is Docker Compose (above).
+Manually, from three separate folders:
+
+  mkdir -p s1 s2 s3
+  (cd s1 && ../kv_server 8081 &)
+  (cd s2 && ../kv_server 8082 &)
+  (cd s3 && ../kv_server 8083 &)
+
+Step 2: Run the benchmark:
+
+  ./kv_bench <stores 1-3> [keys] [threads]
+
+  ./kv_bench 3            3 servers, 300 keys, 3 client threads
+                          (defaults)
+  ./kv_bench 3 3000 3     3 servers, 3000 keys, 3 client threads
+  ./kv_bench 1 3000 8     Only port 8081, 8 client threads
+
+"stores" uses the first N ports (1 = 8081; 2 = 8081-8082;
+3 = 8081-8083). Keys can be up to 1,000,000 and threads up to 64.
+
+Example output:
+
+  KV stores: 3 | keys: 3000 | client threads: 3
+  Distribution (keys assigned by consistent hashing):
+    Port 8081: 1013 keys (33.8%)
+    Port 8082: 1026 keys (34.2%)
+    Port 8083: 961 keys (32.0%)
+  PUT: ok=3000 mismatch=0 error=0 time=0.150s throughput=20062.6 ops/s avg=0.15 ms p99=0.35 ms
+  GET: ok=3000 mismatch=0 error=0 time=0.129s throughput=23322.5 ops/s avg=0.13 ms p99=0.25 ms
+
+Saved results from earlier trials are in benchmark_results/.
+
+
+----------------------------------------------------------------
+TROUBLESHOOTING
+----------------------------------------------------------------
+
+  "bind/listen: Address already in use"
+      Another process is using that port. Pick another one, for
+      example: ./kv_server 9000
+
+  "Could not initialize persistent storage"
+      data.wal is corrupted or the directory is not writable. Check
+      the file, or delete it to start fresh.
+
+  "curl: Connection refused"
+      The server is not running, or you are connecting from another
+      machine while it is bound to 127.0.0.1 (use KV_BIND=0.0.0.0).
+
+  {"error":"Invalid key"}
+      The key has characters other than letters, digits, underscore,
+      hyphen, or period, or is longer than 255 characters.
+
+  {"error":"Expected JSON string without newlines"}
+      The body must look exactly like {"value":"..."}.
+
+  Benchmark shows error= counts
+      Not all servers are running on ports 8081-8083, or they share
+      one data.wal directory.
+
+
+----------------------------------------------------------------
+KNOWN LIMITATIONS
+----------------------------------------------------------------
+
+  - GET returns the stored value without re-escaping it, so a value
+    containing a double quote or backslash comes back as invalid JSON.
+
+  - There is no authentication or TLS. Keep the server on localhost or
+    a trusted network.
+
+  - data.wal is never compacted, so it grows with every write and
+    delete.
+
+  - Storage uses a linked list, so lookups are O(n) in the number of
+    keys.
